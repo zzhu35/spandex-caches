@@ -263,14 +263,11 @@ void l2_spandex_tb::l2_test()
     put_fwd_in(FWD_REQ_S /* coh_msg */, addr1.word /* addr */, 2 /* req_id */,
         0 /* line */, 0b0011 /* word_mask */);
 
-    get_rsp_out(RSP_RVK_O /* coh_msg */, 2 /* req_id */, 0 /* to_req */, addr1.word /* addr */,
-        line /* line */, 0b0011 /* word_mask */);
-
-    wait();
-
     get_rsp_out(RSP_S /* coh_msg */, 2 /* req_id */, 1 /* to_req */, addr1.word /* addr */,
         line /* line */, 0b0011 /* word_mask */);
-
+    wait();
+    get_rsp_out(RSP_RVK_O /* coh_msg */, 2 /* req_id */, 0 /* to_req */, addr1.word /* addr */,
+        line /* line */, 0b0011 /* word_mask */);
     wait();
 
     get_inval(addr1.word /* addr */, DATA /* hprot */);
@@ -1384,10 +1381,61 @@ void l2_spandex_tb::l2_test()
     put_fwd_in(FWD_RVK_O /* coh_msg */, addr.word /* addr */, 1 /* req_id */,
             0 /* line */, 0b0010 /* word_mask */);
 
+    // L1 invalidation now precedes the home-directed revoke data
+    get_inval(addr.word /* addr */, DATA /* hprot */);
+
     get_rsp_out(RSP_RVK_O /* coh_msg */, 1 /* req_id */, 0 /* to_req */, addr.word /* addr */,
             line /* line */, 0b0010 /* word_mask */);
 
-    get_inval(addr.word /* addr */, DATA /* hprot */);
+    ////////////////////////////////////////////////////////////////
+    // Directed: inval-before-ack with the L1 ready held, duplicate
+    // invalidations and a revoke on a line this L2 does not hold.
+    // A response offered before the inval hangs here.
+    ////////////////////////////////////////////////////////////////
+    {
+        addr_breakdown_t fa;
+        fa.breakdown(0x82620400);
+        for (int k = 0; k < 2; k++) {
+            hold_l1.write(true); wait();
+            put_fwd_in(FWD_INV_SPDX, fa.word, 0, 0, WORD_MASK_ALL);
+            for (int i = 0; i < 20; i++) {
+                if (response_valid.read()) SC_REPORT_FATAL("Spandex retirement", "home ACK preceded L1 handshake");
+                wait();
+            }
+            hold_l1.write(false);
+            get_inval(fa.word, DATA);
+            get_rsp_out(RSP_INV_ACK_SPDX, 0, 0, fa.word, 0, WORD_MASK_ALL);
+        }
+        put_fwd_in(FWD_RVK_O, fa.word, 0, 0, WORD_MASK_ALL);
+        get_inval(fa.word, DATA); // not an owner: L1 inval only, no data response
+    }
+
+    // Exercise the accelerator wrapper's exact release+acquire fence with a
+    // real buffered store and the final home ownership response withheld.
+    {
+        addr_breakdown_t fa;
+        fa.breakdown(0x82763400);
+        const word_t value = 0xbad01234;
+        put_cpu_req(cpu_req, WRITE, WORD, fa.word, value, DATA, 0, 0, 0, 0, 0, 0, 0);
+        wait(); wait();
+        l2_fence_tb.put(3);
+        get_req_out(REQ_O, fa.word, DATA, line_t(value), 1);
+        for (int i = 0; i < 40; i++) {
+            if (acc_flush_done.read()) SC_REPORT_FATAL("Spandex FULL", "write ownership still outstanding");
+            wait();
+        }
+        put_rsp_in(RSP_O, fa.word, 0, 1, 0);
+        unsigned cycles = 0;
+        while (!acc_flush_done.read() && ++cycles < 10000) wait();
+        if (!acc_flush_done.read()) SC_REPORT_FATAL("Spandex FULL", "final ownership did not release fence");
+        for (int i = 0; i < 15; i++) {
+            wait();
+            if (acc_flush_done.read()) SC_REPORT_FATAL("Spandex FULL", "duplicate terminal completion");
+        }
+        put_fwd_in(FWD_REQ_V, fa.word, 1, 0, 1);
+        get_rsp_out(RSP_V, 1, 1, fa.word, line_t(value), 1);
+        CACHE_REPORT_INFO("[SPANDEX] PASS FULL fence on buffered store with held ownership response");
+    }
 
 	CACHE_REPORT_VAR(sc_time_stamp(), "[SPANDEX] Error count", error_count);
 
@@ -1570,17 +1618,17 @@ void l2_spandex_tb::get_bresp(sc_uint<2> gold_bresp_val)
 void l2_spandex_tb::get_inval(addr_t addr, hprot_t hprot)
 {
     l2_inval_t inval;
-    
-    l2_inval_tb.get(inval);
-
-    if (inval.addr != addr.range(TAG_RANGE_HI, SET_RANGE_LO) || inval.hprot != hprot) {
-	CACHE_REPORT_ERROR("get inval.addr", inval.addr);
-	CACHE_REPORT_ERROR("get inval.addr gold", addr.range(TAG_RANGE_HI, SET_RANGE_LO));
-	CACHE_REPORT_ERROR("get inval.hprot", inval.hprot);
-	CACHE_REPORT_ERROR("get inval.hprot gold", hprot);
-    error_count++;
+    for (unsigned off = 0; off < (1U << OFFSET_BITS); off += 16) {
+        l2_inval_tb.get(inval);
+        const addr_t expected = ((addr >> OFFSET_BITS) << OFFSET_BITS) + off;
+        if (inval.addr != expected || inval.hprot != hprot) {
+            CACHE_REPORT_ERROR("get inval.addr", inval.addr);
+            CACHE_REPORT_ERROR("get inval.addr gold", expected);
+            CACHE_REPORT_ERROR("get inval.hprot", inval.hprot);
+            CACHE_REPORT_ERROR("get inval.hprot gold", hprot);
+            error_count++;
+        }
     }
-
     if (rpt)
 	CACHE_REPORT_VAR(sc_time_stamp(), "INVAL", inval);
 }

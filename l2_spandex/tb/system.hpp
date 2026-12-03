@@ -20,6 +20,16 @@ public:
 
     // Reset signal
     sc_in<bool> rst;
+    sc_signal<bool> dma_fence_capable;
+    sc_signal<bool> hold_l1;
+    put_get_channel<l2_inval_t> l1_sink;
+
+    void stall_l1() {
+        const bool enabled = !hold_l1.read();
+        l2_inval_chnl.ready.write(enabled && l1_sink.ready.read());
+        l1_sink.valid.write(enabled && l2_inval_chnl.valid.read());
+        l1_sink.data.write(l2_inval_chnl.data.read());
+    }
 
     // Signals
     sc_signal<bool> flush_done;
@@ -60,6 +70,7 @@ public:
     	// Binding L2 cache
     	dut->clk(clk);
     	dut->rst(rst);
+        dut->dma_fence_capable(dma_fence_capable);
     	dut->flush_done(flush_done);
     	dut->acc_flush_done(acc_flush_done);
     	dut->l2_cpu_req(l2_cpu_req_chnl);
@@ -89,7 +100,11 @@ public:
     	tb->l2_flush_tb(l2_flush_chnl); 
     	tb->l2_fence_tb(l2_fence_chnl); 
     	tb->l2_rd_rsp_tb(l2_rd_rsp_chnl);
-    	tb->l2_inval_tb(l2_inval_chnl);
+        tb->l2_inval_tb(l1_sink);
+        tb->hold_l1(hold_l1);
+        tb->response_valid(l2_rsp_out_chnl.valid);
+        SC_METHOD(stall_l1);
+        sensitive << hold_l1 << l1_sink.ready << l2_inval_chnl.valid << l2_inval_chnl.data;
     	tb->l2_bresp_tb(l2_bresp_chnl);
     	tb->l2_req_out_tb(l2_req_out_chnl);
     	tb->l2_fwd_out_tb(l2_fwd_out_chnl);

@@ -33,6 +33,7 @@ public:
 
     // Reset signal
     sc_in<bool> rst;
+    sc_out<bool> dma_fence_capable;
 
 #ifdef L2_DEBUG
     // Debug signals
@@ -113,7 +114,7 @@ public:
 
     // Output ports
     put_initiator<l2_rd_rsp_t>      l2_rd_rsp;
-    put_initiator<l2_inval_t>   	l2_inval;
+    nb_put_initiator<l2_inval_t>   	l2_inval;
     put_initiator<sc_uint<2> >   	l2_bresp;
     nb_put_initiator<l2_req_out_t>  l2_req_out;
     nb_put_initiator<l2_fwd_out_t>  l2_fwd_out;
@@ -285,6 +286,8 @@ private:
     bool ongoing_flush;
     uint32_t flush_way, flush_set;
     bool ongoing_fence;
+    sc_uint<2> pending_fence;
+    sc_uint<2> requests_before_fence;
     sc_uint<2> is_fence; 
     
     uint32_t entered_main_loop;

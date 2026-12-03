@@ -20,18 +20,19 @@ public:
 
     // Reset signal
     sc_in<bool> rst;
+    sc_signal<bool> dma_fence_capable;
 
     // Channels
     // To LLC cache
     put_get_channel<llc_req_in_t<CACHE_ID_WIDTH> >			llc_req_in_chnl;
-    put_get_channel<llc_req_in_t<LLC_COH_DEV_ID_WIDTH> >		llc_dma_req_in_chnl;
+    put_get_channel<llc_req_in_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> >		llc_dma_req_in_chnl;
     put_get_channel<llc_rsp_in_t>		llc_rsp_in_chnl;
     put_get_channel<llc_mem_rsp_t>		llc_mem_rsp_chnl;
     put_get_channel<bool>				llc_rst_tb_chnl;
 
     // From LLC cache
     put_get_channel<llc_rsp_out_t<CACHE_ID_WIDTH> >			llc_rsp_out_chnl;
-    put_get_channel<llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH> >	llc_dma_rsp_out_chnl;
+    put_get_channel<llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> >	llc_dma_rsp_out_chnl;
     put_get_channel<llc_fwd_out_t>		llc_fwd_out_chnl;
     put_get_channel<llc_mem_req_t>		llc_mem_req_chnl;
     put_get_channel<bool>				llc_rst_tb_done_chnl;
@@ -56,6 +57,7 @@ public:
 		// Binding LLC cache
 		dut->clk(clk);
 		dut->rst(rst);
+        dut->dma_fence_capable(dma_fence_capable);
 		dut->llc_req_in(llc_req_in_chnl);
 		dut->llc_dma_req_in(llc_dma_req_in_chnl);
 		dut->llc_rsp_in(llc_rsp_in_chnl);

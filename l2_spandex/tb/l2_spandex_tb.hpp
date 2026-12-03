@@ -28,6 +28,8 @@ public:
 
     // Reset signal
     sc_in<bool> rst;
+    sc_out<bool> hold_l1;
+    sc_in<bool> response_valid;
 
     // Other signals
     sc_in<bool> flush_done;

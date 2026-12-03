@@ -26,24 +26,10 @@ void l2_spandex::drain_wb()
         }
     }
 
-    bool mshr_no_reqo = true;
-    for (int i = 0; i < N_REQS; i++)
-    {
-        HLS_UNROLL_LOOP(ON, "wb drain");
-        if (reqs[i].state == SPX_XR || reqs[i].state == SPX_XRV || reqs[i].state == SPX_AMO)
-        {
-            mshr_no_reqo = false;
-            break;
-        }
-    }
-    drain_in_progress = !((wbs_cnt == N_WB) && mshr_no_reqo);
+    // A job may still own live writeback/atomic slots after its write buffer
+    // is empty. All such responses must retire before accelerator completion.
+    drain_in_progress = (wbs_cnt != N_WB || reqs_cnt != N_REQS);
 
-    if (!drain_in_progress && ongoing_fence) {
-        HLS_DEFINE_PROTOCOL("send_flush_done");
-        acc_flush_done.write(true);
-        wait();
-        acc_flush_done.write(false);
-    }
 }
 
 void l2_spandex::add_wb(bool& success, addr_breakdown_t addr_br, word_t word, l2_way_t way, hprot_t hprot, bool dcs_en, bool use_owner_pred, cache_id_t pred_cid)
@@ -241,17 +227,22 @@ void l2_spandex::ctrl()
 
             can_get_fence_in = l2_fence.nb_can_get();
             can_get_rsp_in = l2_rsp_in.nb_can_get();
-            can_get_req_in = ((l2_cpu_req.nb_can_get() && (!drain_in_progress)) || set_conflict) && !evict_stall && !ongoing_fence && (reqs_cnt != 0); // if drain in progress, block all cpu requests
+            const bool cpu_available = l2_cpu_req.nb_can_get();
+            can_get_req_in = ((cpu_available && (!drain_in_progress)) || set_conflict) && !evict_stall && !ongoing_fence && (reqs_cnt != 0); // if drain in progress, block all cpu requests
             can_get_fwd_in = (l2_fwd_in.nb_can_get() && !fwd_stall) || fwd_stall_ended;
             can_get_flush_in = l2_flush.nb_can_get();
 
-            // first check if a fence has arrived;
-            // if there is a valid fence, set do_fence
-            if (can_get_fence_in) {
-                l2_fence.nb_get(is_fence);
-                if(is_fence) {
-                    do_fence = true;
-                }
+            // CPU data and fences have separate one-entry input channels.
+            // Capture the retry slot and the already buffered CPU beat before
+            // admitting a fence, even when both inputs appear in one cycle.
+            if (!pending_fence && can_get_fence_in) {
+                l2_fence.nb_get(pending_fence);
+                requests_before_fence = unsigned(set_conflict) + unsigned(cpu_available);
+            }
+            if (pending_fence && requests_before_fence == 0 && !ongoing_fence && !do_ongoing_flush) {
+                is_fence = pending_fence;
+                pending_fence = 0;
+                do_fence = true;
             } else if (can_get_flush_in) {
                 l2_flush.nb_get(is_sync);
                 do_flush = true;
@@ -275,6 +266,12 @@ void l2_spandex::ctrl()
                 // we will check whether drain has completed. if it has, we will invoke
                 // the self-invalidation - a blocking operation - and then set the fence as done.
                 if (is_fence[0]) self_invalidate();
+                if (is_fence[1]) {
+                    HLS_DEFINE_PROTOCOL("send_acc_flush_done");
+                    acc_flush_done.write(true);
+                    wait();
+                    acc_flush_done.write(false);
+                }
                 ongoing_fence = false;
                 is_fence = 0;
             } else if (do_ongoing_flush && !drain_in_progress) {
@@ -287,7 +284,7 @@ void l2_spandex::ctrl()
                     wait();
                     flush_done.write(0);
                 }
-            } else if (can_get_req_in) { // assuming
+            } else if (can_get_req_in && !ongoing_fence && !do_ongoing_flush) {
                 if (!set_conflict) {
                     get_cpu_req(cpu_req);
                 } else {
@@ -329,7 +326,6 @@ void l2_spandex::ctrl()
             // and unset that bit, so that we don't invoke multiple drains
             if (is_fence[1]) {
                 drain_in_progress = true;
-                is_fence[1] = 0;
             }
         } else if (do_flush) {
             drain_in_progress = true;
@@ -608,15 +604,21 @@ void l2_spandex::ctrl()
                         }
                         {
                             HLS_DEFINE_PROTOCOL("send rsp_inv_ack_spdx fwd_stall");
-                            send_rsp_out(RSP_INV_ACK_SPDX, 0, 0, fwd_in.addr, 0, WORD_MASK_ALL);
-                            wait();
+                            // L1 invalidation first, home-directed ack after
                             send_inval(fwd_in.addr, DATA);
+                            wait();
+                            send_rsp_out(RSP_INV_ACK_SPDX, 0, 0, fwd_in.addr, 0, WORD_MASK_ALL);
                         }
                         success = true;
                     }
                     break;
                     case FWD_REQ_O:
                     {
+                        {
+                            HLS_DEFINE_PROTOCOL("send_invalidate_1");
+                            send_inval(fwd_in.addr, DATA);
+                        }
+
                         // Not checking word mask here
                         // Fwd Req O only comes from llc, word mask should be correct
                         if(reqs[reqs_fwd_stall_i].state == SPX_RI){
@@ -643,15 +645,15 @@ void l2_spandex::ctrl()
                                 } 
                             }
                         }
-                        {
-                            HLS_DEFINE_PROTOCOL("send_invalidate_1");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
-                        }
                     }
                     break;
                     case FWD_REQ_Odata:
                     {
+                        {
+                            HLS_DEFINE_PROTOCOL("send_invalidate_2");
+                            send_inval(fwd_in.addr, DATA);
+                        }
+
                         // Not checking word mask here
                         // Fwd Req Odata only comes from llc, word mask should be correct
                         if(reqs[reqs_fwd_stall_i].state == SPX_RI){
@@ -677,11 +679,6 @@ void l2_spandex::ctrl()
                                     success = true;
                                 } 
                             }
-                        }
-                        {
-                            HLS_DEFINE_PROTOCOL("send_invalidate_2");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
                         }
                     }
                     break;
@@ -718,6 +715,13 @@ void l2_spandex::ctrl()
                     break;
                     case FWD_RVK_O:
                     {
+                        {
+                            // L1 invalidation first (blocks until the L1 side
+                            // accepts), home-directed revoke data after
+                            HLS_DEFINE_PROTOCOL("send_invalidate_3_first");
+                            send_inval(fwd_in.addr, DATA);
+                            wait();
+                        }
                         if (reqs[reqs_fwd_stall_i].state == SPX_RI)
                         {
                             // handle SPX_RI - LLC_OV deadlock
@@ -749,13 +753,17 @@ void l2_spandex::ctrl()
                         } 
                         {
                             HLS_DEFINE_PROTOCOL("send_invalidate_3");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
+                            wait(); // inval already sent ahead of the response
                         }
                     }
                     break;
                     case FWD_REQ_S:
                     {
+                        {
+                            HLS_DEFINE_PROTOCOL("send_invalidate_4");
+                            send_inval(fwd_in.addr, DATA);
+                        }
+
                         // Not checking word mask here
                         // Fwd Req S only comes from llc, word mask should be correct
                         if(reqs[reqs_fwd_stall_i].state == SPX_RI){
@@ -783,11 +791,6 @@ void l2_spandex::ctrl()
                                     success = true;
                                 }
                             }
-                        }
-                        {
-                            HLS_DEFINE_PROTOCOL("send_invalidate_4");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
                         }
                     }
                     break;
@@ -844,18 +847,24 @@ void l2_spandex::ctrl()
                             }
                         }
                         {
-                            HLS_DEFINE_PROTOCOL("send rsp_inv_ack_spdx");
-                            send_rsp_out(RSP_INV_ACK_SPDX, 0, 0, fwd_in.addr, 0, WORD_MASK_ALL);
+                            // L1 invalidation first, home-directed ack after
+                            HLS_DEFINE_PROTOCOL("send_invalidate_5");
+                            send_inval(fwd_in.addr, DATA);
+                            wait();
                         }
                         {
-                            HLS_DEFINE_PROTOCOL("send_invalidate_5");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
+                            HLS_DEFINE_PROTOCOL("send rsp_inv_ack_spdx");
+                            send_rsp_out(RSP_INV_ACK_SPDX, 0, 0, fwd_in.addr, 0, WORD_MASK_ALL);
                         }
                     }
                     break;
                     case FWD_REQ_O:
                     {
+                        {
+                            HLS_DEFINE_PROTOCOL("send_invalidate_6");
+                            send_inval(fwd_in.addr, DATA);
+                        }
+
                         word_mask_t ack_mask = 0;
                         // line exists
                         if (tag_hit) {
@@ -873,15 +882,15 @@ void l2_spandex::ctrl()
                                 send_rsp_out(RSP_O, fwd_in.req_id, true, fwd_in.addr, 0, ack_mask);
                             }
                         }
-                        {
-                            HLS_DEFINE_PROTOCOL("send_invalidate_6");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
-                        }
                     }
                     break;
                     case FWD_REQ_Odata:
                     {
+                        {
+                            HLS_DEFINE_PROTOCOL("send_invalidate_7");
+                            send_inval(fwd_in.addr, DATA);
+                        }
+
                         word_mask_t ack_mask = 0;
                         // line exists
                         if (tag_hit) {
@@ -898,11 +907,6 @@ void l2_spandex::ctrl()
                                 HLS_DEFINE_PROTOCOL("fwd_req_v_rsp_ack");
                                 send_rsp_out(RSP_Odata, fwd_in.req_id, true, fwd_in.addr, line_buf[way_hit], ack_mask);
                             }
-                        }
-                        {
-                            HLS_DEFINE_PROTOCOL("send_invalidate_7");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
                         }
                     }
                     break;
@@ -945,6 +949,13 @@ void l2_spandex::ctrl()
                     case FWD_RVK_O:
                     {
                         word_mask_t rsp_mask = 0;
+                        {
+                            // L1 invalidation first (blocks until the L1 side
+                            // accepts), home-directed revoke data after
+                            HLS_DEFINE_PROTOCOL("send_invalidate_8_first");
+                            send_inval(fwd_in.addr, DATA);
+                            wait();
+                        }
                         if (tag_hit) {
                             for (int i = 0; i < WORDS_PER_LINE; i++)
                             {
@@ -962,13 +973,17 @@ void l2_spandex::ctrl()
                         }
                         {
                             HLS_DEFINE_PROTOCOL("send_invalidate_8");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
+                            wait(); // inval already sent ahead of the response
                         }
                     }
                     break;
                     case FWD_REQ_S:
                     {
+                        {
+                            HLS_DEFINE_PROTOCOL("send_invalidate_9");
+                            send_inval(fwd_in.addr, DATA);
+                        }
+
                         word_mask_t rsp_mask = 0;
                         if (tag_hit) {
                             for (int i = 0; i < WORDS_PER_LINE; i++)
@@ -986,11 +1001,6 @@ void l2_spandex::ctrl()
                                 send_rsp_out(RSP_RVK_O, fwd_in.req_id, false, fwd_in.addr, line_buf[way_hit], rsp_mask);
                             }
 
-                        }
-                        {
-                            HLS_DEFINE_PROTOCOL("send_invalidate_9");
-                            wait();
-                            send_inval(fwd_in.addr, DATA);
                         }
                     }
                     break;
@@ -1387,6 +1397,9 @@ void l2_spandex::ctrl()
                 }
             }
         }
+        if (pending_fence && requests_before_fence && do_cpu_req && !set_conflict)
+            --requests_before_fence;
+
         if ((do_cpu_req && !set_conflict) || (do_fwd && !fwd_stall) || do_rsp){
             for (int i = 0; i < L2_WAYS; i++) {
                 sc_uint<SPX_STABLE_STATE_BITS * WORDS_PER_LINE> line_state = 0;
@@ -1458,6 +1471,7 @@ void l2_spandex::ctrl()
 
 inline void l2_spandex::reset_io()
 {
+    dma_fence_capable.write(true);
 
     /* Reset put-get channels */
     l2_cpu_req.reset_get();
@@ -1627,6 +1641,8 @@ inline void l2_spandex::reset_io()
     reqs_atomic_i = 0;
     ongoing_flush = false;
     drain_in_progress = false;
+    ongoing_fence = false;
+    is_fence = pending_fence = requests_before_fence = 0;
     do_ongoing_flush = false;
     wb_evict = 0;
     flush_set = 0;
@@ -1720,9 +1736,17 @@ void l2_spandex::send_inval(line_addr_t addr_inval, hprot_t hprot_inval)
     SEND_INVAL;
 
     l2_inval_t inval_out;
-    inval_out.addr = addr_inval;
     inval_out.hprot = hprot_inval;
-    l2_inval.put(inval_out);
+    const addr_t base = (addr_t)addr_inval << OFFSET_BITS;
+    // Each real CPU-private snoop covers a 16-byte subline.
+    for (unsigned off = 0; off < (1U << OFFSET_BITS); off += 16) {
+        inval_out.addr = base + off;
+        while (!l2_inval.nb_can_put()) wait();
+        l2_inval.nb_put(inval_out);
+        // Posting to the output register is earlier than its external handshake.
+        wait();
+        while (!l2_inval.nb_can_put()) wait();
+    }
 }
 
 inline void l2_spandex::send_req_out(coh_msg_t coh_msg, hprot_t hprot, line_addr_t line_addr, line_t line, word_mask_t word_mask)
@@ -2116,6 +2140,7 @@ void l2_spandex::flush()
 {
     sc_uint<SPX_STABLE_STATE_BITS * WORDS_PER_LINE> line_state;
     bool success = false;
+    bool flush_last = false;
     line_t line_data;
     hprot_t line_hprot;
     l2_tag_t line_tag;
@@ -2179,10 +2204,12 @@ void l2_spandex::flush()
 
     if (success) {
         states.port1[0][flush_line] = 0;
-        flush_line++;
+        // the last line is flushed too before the flush is declared complete
+        flush_last = (flush_line == L2_LINES - 1);
+        if (!flush_last) flush_line++;
     }
 
-    if (flush_line == L2_LINES - 1)
+    if (flush_last)
     {
         current_valid_state = 1;
         flush_complete = true;

@@ -145,6 +145,16 @@ http://rsim.cs.uiuc.edu/
 #define RSP_WTdata     8
 #define RSP_WB_ACK     9
 
+// Ordered DMA terminal fence (DMA-only LLC channels).
+// Request: mix_msg_t value 0 on llc_dma_req_in (REQ_S is never legal there).
+// Acknowledge: full-width coh_msg_t (4 bit) value 13 on llc_dma_rsp_out. 13 is
+// not a Spandex response type (RSP_S..RSP_WB_ACK use 0..9) and its low two
+// bits ("01") equal the 2-bit MESI LLC_DMA_FENCE_ACK code.
+#ifndef LLC_DMA_FENCE_REQ
+#define LLC_DMA_FENCE_REQ 0
+#endif
+#define LLC_DMA_FENCE_ACK_SPDX 13
+
 // AMOS
 #define AMO_SWAP    48      // 0b110000 // SWAP
 #define AMO_ADD     32      // 0b100000 // ADD
