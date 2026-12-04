@@ -36,6 +36,7 @@ public:
 
     // Reset signal
     sc_in<bool> rst;
+    sc_out<bool> dma_fence_capable;
 
 #ifdef LLC_DEBUG
     // Debug signals
@@ -93,14 +94,14 @@ public:
 
     // Input ports
     nb_get_initiator<llc_req_in_t<CACHE_ID_WIDTH> >          llc_req_in;
-    nb_get_initiator<llc_req_in_t<LLC_COH_DEV_ID_WIDTH> >    llc_dma_req_in;
+    nb_get_initiator<llc_req_in_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> >    llc_dma_req_in;
     nb_get_initiator<llc_rsp_in_t>      llc_rsp_in;
     nb_get_initiator<llc_mem_rsp_t>     llc_mem_rsp;
     nb_get_initiator<bool>              llc_rst_tb;
 
     // Output ports
     nb_put_initiator<llc_rsp_out_t<CACHE_ID_WIDTH> >         llc_rsp_out;
-    nb_put_initiator<llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH> >   llc_dma_rsp_out;
+    nb_put_initiator<llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> >   llc_dma_rsp_out;
     nb_put_initiator<llc_fwd_out_t>     llc_fwd_out;
     nb_put_initiator<llc_mem_req_t>     llc_mem_req;
     nb_put_initiator<bool>              llc_rst_tb_done;
@@ -221,7 +222,7 @@ public:
     // returns number of incack to expect
     inline int send_inv_with_sharer_list(line_addr_t addr, sharers_t sharer_list);
 
-    inline void send_dma_rsp_out(coh_msg_t coh_msg, line_addr_t addr, line_t line, llc_coh_dev_id_t req_id, cache_id_t dest_id, invack_cnt_t invack_cnt, word_offset_t word_offset);
+    inline void send_dma_rsp_out(coh_msg_t coh_msg, line_addr_t addr, line_t line, llc_coh_dev_id_t req_id, cache_id_t dest_id, invack_cnt_t invack_cnt, dma_word_offset_t word_offset);
 
     inline bool is_amo(coh_msg_t coh_msg);
 
@@ -246,7 +247,7 @@ private:
     bool evict_stall, evict_inprogress;
     llc_req_in_t<CACHE_ID_WIDTH> llc_req_conflict;
     llc_req_in_t<CACHE_ID_WIDTH> llc_req_stall;
-    llc_req_in_t<LLC_COH_DEV_ID_WIDTH> dma_req_in;
+    llc_req_in_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> dma_req_in;
     bool dma_read_pending;
     bool dma_write_pending;
     addr_t dma_addr;
@@ -257,6 +258,13 @@ private:
     bool dma_start;
     bool recall_pending;
     bool recall_valid;
+    bool dma_fence_pending; // terminal fence dequeued, acknowledge not yet sent
+    bool dma_retry;         // current DMA beat was blocked and must be retried
+    bool dma_turn;          // round-robin: a CPU request was served last, DMA work goes next
+    llc_way_t recall_way;   // way latched when a DMA recall is issued
+    bool recall_evict;      // evict flag latched together with recall_way
+    sharers_t inv_sent_mask; // sharers invalidated in the current iteration
+    sharers_t reqs_inv_pending[LLC_N_REQS]; // per transaction: sharers still owing an invack
 
     sc_uint<LLC_REQS_BITS_P1> reqs_cnt;
 };

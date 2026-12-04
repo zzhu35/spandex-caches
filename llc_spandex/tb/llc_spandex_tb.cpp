@@ -199,7 +199,7 @@ void llc_spandex_tb::llc_test()
 
     get_fwd_out(FWD_REQ_S /* coh_msg */, addr.word /* addr */, 1 /* req_id */, 0 /* dest_id */, 0b10 /* word_mask*/);
 
-    put_rsp_in(RSP_S /* rsp_msg */, addr.word /* addr */, line /* line */, 0 /* req_id */, 0b10 /* word_mask */);
+    put_rsp_in(RSP_RVK_O /* home-directed owner data */, addr.word /* addr */, line /* line */, 0 /* req_id */, 0b10 /* word_mask */);
 
     line = orig_line;
 
@@ -330,6 +330,158 @@ void llc_spandex_tb::llc_test()
 
     wait();
 
+	CACHE_REPORT_VAR(sc_time_stamp(), "[SPANDEX] Error count before DMA fence tests", error_count);
+
+    ////////////////////////////////////////////////////////////////
+    // DMA terminal fence / acknowledged recall directed tests.
+    // A wrong ordering in the DUT shows up as a hang here (blocking
+    // get on the channel that must fire first), a wrong payload as
+    // an error.
+    ////////////////////////////////////////////////////////////////
+    {
+        addr_breakdown_llc_t fa, fb;
+        fa.breakdown(0x82520400);
+        fb.breakdown(0x82530800);
+        const invack_cnt_t dma_last_full = (((DMA_WORDS_PER_LINE) - 1) << 1) | 1;
+        line_t rd_len = 0;
+        rd_len.range(BITS_PER_LINE - 1, BITS_PER_LINE - ADDR_BITS) = DMA_WORDS_PER_LINE;
+        line_t mem_line, own_line, bogus_line, dma_line, exp_line, wt_line;
+        for (int i = 0; i < WORDS_PER_LINE; i++) {
+            mem_line.range((i + 1) * BITS_PER_WORD - 1, i * BITS_PER_WORD)   = 0x1000 + i;
+            own_line.range((i + 1) * BITS_PER_WORD - 1, i * BITS_PER_WORD)   = 0x2000 + i;
+            bogus_line.range((i + 1) * BITS_PER_WORD - 1, i * BITS_PER_WORD) = 0xbad0 + i;
+            dma_line.range((i + 1) * BITS_PER_WORD - 1, i * BITS_PER_WORD)   = 0x3000 + i;
+            wt_line.range((i + 1) * BITS_PER_WORD - 1, i * BITS_PER_WORD)    = 0x4000 + i;
+        }
+
+        // Distinguish each high half from owner data on a partial DMA write.
+        own_line.range(BITS_PER_LINE - 1, BITS_PER_LINE - 32) = 0x11223344;
+        dma_line.range(BITS_PER_LINE - 1, BITS_PER_LINE - 32) = 0xaabbccdd;
+        // F1: fence on an idle LLC, acknowledge taken late (held ready)
+        CACHE_REPORT_INFO("[SPANDEX] F1: idle fence");
+        put_dma_req_in(LLC_DMA_FENCE_REQ, fa.word, 0, 0, 0, 0, 0);
+        wait();
+        for (int i = 0; i < 20; i++) wait();
+        get_dma_rsp_out(LLC_DMA_FENCE_ACK_SPDX, fa.word, 0, 1, 0, 0, 0);
+        wait();
+
+        // F2: stalled real recall with invalid/duplicate responses.
+        // L2 #1 owns the entire line. DMA overwrites only its final 32-bit lane.
+        CACHE_REPORT_INFO("[SPANDEX] F2: stalled owner recall");
+        put_req_in(REQ_Odata, fa.word, 0, 1, DATA, 0, 0, WORD_MASK_ALL);
+        wait();
+        get_mem_req(0, WORD, DATA, fa.word, 0);
+        put_mem_rsp(mem_line);
+        get_rsp_out(RSP_Odata, fa.word, mem_line, 0, 1, 1, 0, WORD_MASK_ALL);
+        wait();
+
+        put_dma_req_in(REQ_DMA_WRITE_BURST, fa.word, dma_line, 0, 1 /* last beat */, DMA_WORDS_PER_LINE - 1, 0 /* final 32-bit lane only */);
+        wait();
+        get_fwd_out(FWD_RVK_O, fa.word, 0, 1, WORD_MASK_ALL);
+        wait();
+        for (int i = 0; i < 20; i++) wait();
+        // wrong line, wrong source, wrong message: none may complete the recall
+        put_rsp_in(RSP_INV_ACK_SPDX, fb.word, 0, 1, WORD_MASK_ALL);
+        wait();
+        put_rsp_in(RSP_RVK_O, fb.word, bogus_line, 1, WORD_MASK_ALL);
+        wait();
+        put_rsp_in(RSP_RVK_O, fa.word, bogus_line, 2, WORD_MASK_ALL);
+        wait();
+        put_rsp_in(RSP_INV_ACK_SPDX, fa.word, 0, 1, WORD_MASK_ALL);
+        wait();
+        for (int i = 0; i < 20; i++) wait();
+        // A CPU read to the same line is ready before the owner responds.
+        // It must see the merged line, including the returning owner's untouched bytes.
+        put_req_in(REQ_V, fa.word, 0, 3, DATA, 0, 0, WORD_MASK_ALL);
+        wait();
+        // the real owner data, then a late duplicate
+        put_rsp_in(RSP_RVK_O, fa.word, own_line, 1, WORD_MASK_ALL);
+        wait();
+        put_rsp_in(RSP_RVK_O, fa.word, bogus_line, 1, WORD_MASK_ALL);
+        wait();
+
+        exp_line = own_line;
+        exp_line.range(BITS_PER_LINE - 1, BITS_PER_LINE - 32) = dma_line.range(BITS_PER_LINE - 1, BITS_PER_LINE - 32);
+        get_rsp_out(RSP_V, fa.word, exp_line, 0, 3, 3, 0, WORD_MASK_ALL);
+        CACHE_REPORT_INFO("[SPANDEX] PASS queued CPU read after DMA owner recall");
+        wait();
+
+        put_dma_req_in(LLC_DMA_FENCE_REQ, fa.word, 0, 0, 0, 0, 0);
+        wait();
+        get_dma_rsp_out(LLC_DMA_FENCE_ACK_SPDX, fa.word, 0, 1, 0, 0, 0);
+        wait();
+
+        // Independently read the same merged line through the DMA path after its fence.
+        put_dma_req_in(REQ_DMA_READ_BURST, fa.word, rd_len, 0, DATA, 0, 0);
+        wait();
+        get_dma_rsp_out(RSP_DATA_DMA, fa.word, exp_line, dma_last_full, 0, 0, 0);
+        wait();
+
+        // F3: shared line overwritten by DMA: one invack per sharer,
+        // duplicate and foreign invacks do not count.
+        CACHE_REPORT_INFO("[SPANDEX] F3: shared-line recall");
+        put_req_in(REQ_S, fb.word, 0, 1, DATA, 0, 0, WORD_MASK_ALL);
+        wait();
+        get_mem_req(0, WORD, DATA, fb.word, 0);
+        put_mem_rsp(mem_line);
+        get_rsp_out(RSP_S, fb.word, mem_line, 0, 1, 1, 0, WORD_MASK_ALL);
+        wait();
+        put_req_in(REQ_S, fb.word, 0, 2, DATA, 0, 0, WORD_MASK_ALL);
+        wait();
+        get_rsp_out(RSP_S, fb.word, mem_line, 0, 2, 2, 0, WORD_MASK_ALL);
+        wait();
+
+        put_dma_req_in(REQ_DMA_WRITE_BURST, fb.word, dma_line, 0, 1 /* last beat */, 0, DMA_WORDS_PER_LINE - 1);
+        wait();
+        get_fwd_out(FWD_INV_SPDX, fb.word, 0, 1, WORD_MASK_ALL);
+        wait();
+        get_fwd_out(FWD_INV_SPDX, fb.word, 0, 2, WORD_MASK_ALL);
+        wait();
+        put_rsp_in(RSP_INV_ACK_SPDX, fb.word, 0, 1, WORD_MASK_ALL);
+        wait();
+        put_rsp_in(RSP_INV_ACK_SPDX, fb.word, 0, 1, WORD_MASK_ALL);
+        wait(); // duplicate
+        put_rsp_in(RSP_INV_ACK_SPDX, fb.word, 0, 3, WORD_MASK_ALL);
+        wait(); // not a sharer
+        for (int i = 0; i < 20; i++) wait();
+        put_rsp_in(RSP_INV_ACK_SPDX, fb.word, 0, 2, WORD_MASK_ALL);
+        wait();
+
+        put_dma_req_in(LLC_DMA_FENCE_REQ, fb.word, 0, 0, 0, 0, 0);
+        wait();
+        get_dma_rsp_out(LLC_DMA_FENCE_ACK_SPDX, fb.word, 0, 1, 0, 0, 0);
+        wait();
+        put_dma_req_in(REQ_DMA_READ_BURST, fb.word, rd_len, 0, DATA, 0, 0);
+        wait();
+        get_dma_rsp_out(RSP_DATA_DMA, fb.word, dma_line, dma_last_full, 0, 0, 0);
+        wait();
+
+        // F4: fence latched while an ordinary transaction is outstanding:
+        // the transaction's response must come out before the acknowledge.
+        CACHE_REPORT_INFO("[SPANDEX] F4: fence behind pending transaction");
+        put_req_in(REQ_S, fb.word, 0, 1, DATA, 0, 0, WORD_MASK_ALL);
+        wait();
+        get_rsp_out(RSP_S, fb.word, dma_line, 0, 1, 1, 0, WORD_MASK_ALL);
+        wait();
+        put_req_in(REQ_WT, fb.word, wt_line, 2, DATA, 0, 0, WORD_MASK_ALL);
+        wait();
+        get_fwd_out(FWD_INV_SPDX, fb.word, 0, 1, WORD_MASK_ALL);
+        wait();
+        put_dma_req_in(LLC_DMA_FENCE_REQ, fb.word, 0, 0, 0, 0, 0);
+        wait();
+        for (int i = 0; i < 20; i++) wait();
+        put_rsp_in(RSP_INV_ACK_SPDX, fb.word, 0, 1, WORD_MASK_ALL);
+        wait();
+        get_rsp_out(RSP_O, fb.word, 0, 0, 2, 2, 0, WORD_MASK_ALL);
+        wait();
+        get_dma_rsp_out(LLC_DMA_FENCE_ACK_SPDX, fb.word, 0, 1, 0, 0, 0);
+        wait();
+        put_dma_req_in(REQ_DMA_READ_BURST, fb.word, rd_len, 0, DATA, 0, 0);
+        wait();
+        get_dma_rsp_out(RSP_DATA_DMA, fb.word, wt_line, dma_last_full, 0, 0, 0);
+        wait();
+    }
+
 	CACHE_REPORT_VAR(sc_time_stamp(), "[SPANDEX] Error count", error_count);
 
     // End simulation
@@ -363,9 +515,14 @@ void llc_spandex_tb::get_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, in
 
     llc_rsp_out_tb.get(rsp_out);
 
+    // Only selected response words carry payload. Other words may hold
+    // directory owner IDs or stale values. Check every selected bit.
+    line_t payload_mask = 0;
+    for (unsigned word = 0; word < WORDS_PER_LINE; ++word)
+        if (word_mask[word]) payload_mask.range((word + 1)*BITS_PER_WORD - 1, word*BITS_PER_WORD) = ~word_t(0);
     if (rsp_out.coh_msg != coh_msg       ||
 	rsp_out.addr   != addr.range(TAG_RANGE_HI, SET_RANGE_LO) ||
-	(rsp_out.coh_msg != RSP_O && rsp_out.line   != line)         ||
+	(rsp_out.coh_msg != RSP_O && ((rsp_out.line ^ line) & payload_mask) != 0)         ||
 	rsp_out.invack_cnt != invack_cnt ||
 	rsp_out.req_id != req_id         ||
 	rsp_out.dest_id != dest_id ||
@@ -397,9 +554,9 @@ void llc_spandex_tb::get_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, in
 }
 
 void llc_spandex_tb::get_dma_rsp_out(coh_msg_t coh_msg, addr_t addr, line_t line, invack_cnt_t invack_cnt,
-			 llc_coh_dev_id_t req_id, cache_id_t dest_id, word_offset_t woff)
+			 llc_coh_dev_id_t req_id, cache_id_t dest_id, dma_word_offset_t woff)
 {
-    llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH> rsp_out;
+    llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> rsp_out;
 
     llc_dma_rsp_out_tb.get(rsp_out);
 
@@ -527,9 +684,9 @@ void llc_spandex_tb::put_req_in(mix_msg_t coh_msg, addr_t addr, line_t line, cac
 }
 
 void llc_spandex_tb::put_dma_req_in(mix_msg_t coh_msg, addr_t addr, line_t line, llc_coh_dev_id_t req_id,
-                            hprot_t hprot, word_offset_t woff, word_offset_t wvalid)
+                            hprot_t hprot, dma_word_offset_t woff, dma_word_offset_t wvalid)
 {
-    llc_req_in_t<LLC_COH_DEV_ID_WIDTH> req_in;
+    llc_req_in_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> req_in;
     req_in.coh_msg = coh_msg;
     req_in.hprot = hprot;
     req_in.addr = addr.range(TAG_RANGE_HI, SET_RANGE_LO);

@@ -51,6 +51,7 @@ typedef sc_uint<L2_WAY_BITS> l2_way_t;
 typedef sc_uint<LLC_WAY_BITS>		    llc_way_t;
 typedef sc_uint<OFFSET_BITS>		    offset_t;
 typedef sc_uint<WORD_BITS>		    word_offset_t;
+typedef sc_uint<DMA_WORD_BITS> dma_word_offset_t;
 typedef sc_uint<WORDS_PER_LINE>             word_mask_t;
 typedef sc_uint<MAX_RETRY_BITS>		retry_t;
 typedef sc_uint<ARIANE_AMO_BITS>		amo_t;
@@ -203,7 +204,7 @@ public:
 };
 
 // invalidate address
-typedef line_addr_t l2_inval_addr_t;
+typedef addr_t l2_inval_addr_t;
 class l2_inval_t
 {
     public:
@@ -345,7 +346,7 @@ public:
     }
 };
 
-template <unsigned REQ_ID_WIDTH>
+template <unsigned REQ_ID_WIDTH, unsigned OFFSET_WIDTH = WORD_BITS>
 class llc_rsp_out_t
 {
 
@@ -357,7 +358,7 @@ public:
     invack_cnt_t	invack_cnt; // used to mark last line of RSP_DATA_DMA
     sc_uint<REQ_ID_WIDTH> req_id;
     cache_id_t          dest_id;
-    word_offset_t       word_offset;
+    sc_uint<OFFSET_WIDTH>       word_offset;
     word_mask_t word_mask;
 
     llc_rsp_out_t() :
@@ -558,7 +559,7 @@ public:
     }
 };
 
-template <unsigned REQ_ID_WIDTH>
+template <unsigned REQ_ID_WIDTH, unsigned OFFSET_WIDTH = WORD_BITS>
 class llc_req_in_t
 {
 
@@ -569,8 +570,8 @@ public:
     line_addr_t	  addr;
     line_t	  line; // used for dma burst length too
     sc_uint<REQ_ID_WIDTH> req_id;
-    word_offset_t word_offset;
-    word_offset_t valid_words;
+    sc_uint<OFFSET_WIDTH> word_offset;
+    sc_uint<OFFSET_WIDTH> valid_words;
     word_mask_t   word_mask;
 
     llc_req_in_t() :

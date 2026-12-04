@@ -38,6 +38,7 @@ inline bool llc_spandex::is_amo(coh_msg_t coh_msg)
 
 inline void llc_spandex::reset_io()
 {
+    dma_fence_capable.write(true);
 
     // Reset put-get channels
     llc_req_in.reset_get();
@@ -244,6 +245,7 @@ inline void llc_spandex::reset_state()
     for (int i = 0; i < LLC_N_REQS; i++)
     {
         reqs[i].state = LLC_I;
+        reqs_inv_pending[i] = 0;
         wait();
     }
     reqs_cnt = LLC_N_REQS;
@@ -261,6 +263,12 @@ inline void llc_spandex::reset_state()
     recall_pending = false;
     recall_valid = false;
     recall_addr = 0;
+    dma_fence_pending = false;
+    dma_retry = false;
+    dma_turn = false;
+    recall_way = 0;
+    recall_evict = false;
+    inv_sent_mask = 0;
 
     for (int i = 0; i < WORDS_PER_LINE; i++)
     {
@@ -618,10 +626,10 @@ inline void llc_spandex::send_fwd_out(mix_msg_t coh_msg, line_addr_t addr, cache
 }
 
 inline void llc_spandex::send_dma_rsp_out(coh_msg_t coh_msg, line_addr_t addr, line_t line, llc_coh_dev_id_t req_id,
-                           cache_id_t dest_id, invack_cnt_t invack_cnt, word_offset_t word_offset)
+                           cache_id_t dest_id, invack_cnt_t invack_cnt, dma_word_offset_t word_offset)
 {
     SEND_DMA_RSP_OUT;
-    llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH> rsp_out;
+    llc_rsp_out_t<LLC_COH_DEV_ID_WIDTH, DMA_WORD_BITS> rsp_out;
     rsp_out.coh_msg = coh_msg;
     rsp_out.addr = addr;
     rsp_out.line = line;
@@ -731,6 +739,7 @@ inline int llc_spandex::send_inv_with_sharer_list(line_addr_t addr, sharers_t sh
 {
     HLS_DEFINE_PROTOCOL("inv_all_sharers");
     int cnt = 0;
+    inv_sent_mask = sharer_list; // exactly the sources that owe an invack
     for (int i = 0; i < MAX_N_L2; i++) {
         if (sharer_list & (1 << i)) {
             send_fwd_out(FWD_INV_SPDX, addr, 0, i, WORD_MASK_ALL);
@@ -764,6 +773,7 @@ void llc_spandex::fill_reqs(mix_msg_t msg, cache_id_t req_id, addr_breakdown_llc
     reqs[reqs_i].word_mask   = word_mask;
     reqs[reqs_i].req_id      = req_id;
     reqs[reqs_i].is_amo      = false;
+    reqs_inv_pending[reqs_i] = 0;
     reqs_cnt--;
 }
 
@@ -851,6 +861,8 @@ void llc_spandex::ctrl()
         bool is_dma_read_to_resume = false;
         bool is_dma_write_to_resume = false;
         bool is_dma_req_to_get = false;
+        bool is_dma_fence = false;
+        inv_sent_mask = 0;
 
         bool rst_in = false;
         llc_rsp_in_t rsp_in;
@@ -890,7 +902,14 @@ void llc_spandex::ctrl()
             can_get_req_in = llc_req_in.nb_can_get();
             can_get_dma_in = llc_dma_req_in.nb_can_get();
 
-            if (can_get_rsp_in) {
+            // Round-robin between a new ordinary request and DMA work, so that
+            // neither a burst nor a terminal fence waits forever behind CPU
+            // traffic. Stalled/conflicting CPU requests keep their priority.
+            const bool dma_work = can_get_dma_in || dma_read_pending || (dma_write_pending && dma_retry);
+
+            // A completed recall resumes its DMA beat before any further
+            // response is dequeued: the set buffers still hold the recalled set.
+            if (can_get_rsp_in && !(recall_pending && recall_valid)) {
                 // Response
                 is_rsp_to_get = true;
 
@@ -918,7 +937,9 @@ void llc_spandex::ctrl()
                 // Reset or flush
                 is_rst_to_get = true;
 
-            } else if (can_get_req_in || evict_stall || set_conflict) {
+            } else if (evict_stall || set_conflict || (can_get_req_in && !dma_fence_pending && !dma_turn)) {
+                // A latched fence admits no new ordinary request: requests
+                // already dequeued (stalled/conflicting) still run to completion.
                 if (evict_stall) {
                     req_in = llc_req_stall;
                 } else if (set_conflict) {
@@ -936,10 +957,19 @@ void llc_spandex::ctrl()
             } else if (dma_write_pending) {
                 // Pending DMA write
 
-                if (can_get_dma_in) {
+                if (dma_retry) {
+                    // the beat already dequeued was blocked by a pending
+                    // transaction on its line: retry it, do not drop it
+                    is_dma_write_to_resume = true;
+                } else if (can_get_dma_in) {
                     is_dma_write_to_resume = true;
                     do_get_dma_req = true;
                 }
+
+            } else if (dma_fence_pending) {
+                // Terminal fence: acknowledged only once every LLC transaction
+                // (recalls, invalidations, evictions/write-backs) has retired.
+                if (reqs_cnt == LLC_N_REQS && !evict_inprogress) is_dma_fence = true;
 
             } else if (can_get_dma_in) {
                 // New DMA request
@@ -961,7 +991,19 @@ void llc_spandex::ctrl()
 
             if (do_get_dma_req) {
                 llc_dma_req_in.nb_get(dma_req_in);
+                if (is_dma_req_to_get && dma_req_in.coh_msg == LLC_DMA_FENCE_REQ) {
+                    // ordered terminal fence: not a data request
+                    is_dma_req_to_get = false;
+                    dma_fence_pending = true;
+                }
             }
+
+            // Remember contention at service time. A new DMA beat behind a CPU
+            // request gets the next new-request slot. Keep the incoming DMA
+            // channel off the combinational CPU READY path.
+            if (is_req_to_get) dma_turn = dma_work;
+            else if (!dma_work || is_dma_read_to_resume || is_dma_write_to_resume || do_get_dma_req)
+                dma_turn = false;
 
         }
 
@@ -1056,6 +1098,12 @@ void llc_spandex::ctrl()
         // Select select way and determine potential eviction
         lookup(line_br.tag, way, evict);
 
+        if ((is_dma_read_to_resume || is_dma_write_to_resume) && recall_pending && recall_valid) {
+            // resume exactly the way (and eviction decision) that was recalled
+            way = recall_way;
+            evict = recall_evict;
+        }
+
         // Compute llc_address based on selected way
         llc_addr = base + way;
         // Compute memory address to use in case of eviction
@@ -1110,13 +1158,28 @@ void llc_spandex::ctrl()
             sc_uint<LLC_REQS_BITS> reqs_hit_i;
             addr_br_real.breakdown(rsp_in.addr << OFFSET_BITS);
             reqs_lookup(addr_br_real, reqs_hit_i);
+            // reqs_lookup() leaves the index untouched on a miss: a response
+            // only acts on a live transaction of exactly its own line.
+            const bool rsp_reqs_hit = (reqs[reqs_hit_i].state != LLC_I) &&
+                                      (reqs[reqs_hit_i].tag == addr_br_real.tag) &&
+                                      (reqs[reqs_hit_i].set == addr_br_real.set);
             switch (rsp_in.coh_msg) {
                 case RSP_INV_ACK_SPDX:
                 {
-                    reqs[reqs_hit_i].invack_cnt--;
-                    sharers_buf[reqs[reqs_hit_i].way] &= ~(1 << rsp_in.req_id); // clears sharer bit
+                    // An invack only counts against a live transaction that is
+                    // still waiting for invacks (no underflow, no effect on a
+                    // retired entry).
+                    // ... and only once per invalidated source (duplicates and
+                    // foreign sources are dropped).
+                    const bool inv_ack_counts = rsp_reqs_hit && (reqs[reqs_hit_i].invack_cnt != 0) &&
+                                                (((reqs_inv_pending[reqs_hit_i] >> rsp_in.req_id) & 1) != 0);
+                    if (inv_ack_counts) {
+                        reqs[reqs_hit_i].invack_cnt--;
+                        reqs_inv_pending[reqs_hit_i] &= ~(1 << rsp_in.req_id);
+                        sharers_buf[reqs[reqs_hit_i].way] &= ~(1 << rsp_in.req_id); // clears sharer bit
+                    }
 
-                    if (reqs[reqs_hit_i].invack_cnt == 0) {
+                    if (inv_ack_counts && reqs[reqs_hit_i].invack_cnt == 0) {
                         switch (reqs[reqs_hit_i].state) {
                             case LLC_SO:
                             {
@@ -1141,12 +1204,13 @@ void llc_spandex::ctrl()
                                 }
                                 else if (reqs[reqs_hit_i].is_amo) {
                                     HLS_DEFINE_PROTOCOL("send-rsp-817");
-                                    calc_amo(lines_buf[reqs[reqs_hit_i].way], reqs[reqs_hit_i].line, req_in.coh_msg, req_in.word_mask);
+                                    calc_amo(lines_buf[reqs[reqs_hit_i].way], reqs[reqs_hit_i].line, reqs[reqs_hit_i].msg, reqs[reqs_hit_i].word_mask);
                                     send_rsp_out(RSP_WTdata, rsp_in.addr, reqs[reqs_hit_i].line, reqs[reqs_hit_i].req_id, reqs[reqs_hit_i].req_id, 0, 0, reqs[reqs_hit_i].word_mask);
                                 } else {
                                     // nothing
                                 }
-                                lines_buf[reqs[reqs_hit_i].way] = reqs[reqs_hit_i].line;
+                                // an AMO already updated the stored line in place
+                                if (!reqs[reqs_hit_i].is_amo) lines_buf[reqs[reqs_hit_i].way] = reqs[reqs_hit_i].line;
                                 states_buf[reqs[reqs_hit_i].way] = LLC_V;
                                 reqs[reqs_hit_i].state = LLC_I;
                                 reqs_cnt++;
@@ -1189,7 +1253,10 @@ void llc_spandex::ctrl()
                 {
                     for (int i = 0; i < WORDS_PER_LINE; i++) {
                         HLS_UNROLL_LOOP(ON, "rvk-wb");
-                        if (owners_buf[reqs[reqs_hit_i].way] & (1 << i) & rsp_in.word_mask) {
+                        // word accepted only for a live transaction on this line and
+                        // only from the L2 recorded as the owner of that word
+                        if (rsp_reqs_hit && ((owners_buf[reqs[reqs_hit_i].way] & (1 << i) & rsp_in.word_mask) != 0) &&
+                            (rsp_in.req_id.to_int() == lines_buf[reqs[reqs_hit_i].way].range(CACHE_ID_WIDTH - 1 + i * BITS_PER_WORD, i * BITS_PER_WORD).to_int())) {
                             // // found a matching bit in mask
                             // if (rsp_in.req_id.to_int() == lines_buf[reqs[reqs_hit_i].way].range(CACHE_ID_WIDTH - 1 + i * BITS_PER_WORD, i * BITS_PER_WORD).to_int()) // if owner id == req id
                             // {
@@ -1200,7 +1267,7 @@ void llc_spandex::ctrl()
                             // }
                         }
                     }
-                    switch (reqs[reqs_hit_i].state) {
+                    switch (rsp_reqs_hit ? reqs[reqs_hit_i].state : llc_unstable_state_t(LLC_I)) {
                         case LLC_OS:
                         {
                             if (owners_buf[reqs[reqs_hit_i].way] == 0)
@@ -1223,7 +1290,7 @@ void llc_spandex::ctrl()
                                 }
                                 else if (reqs[reqs_hit_i].is_amo) {
                                     HLS_DEFINE_PROTOCOL("send-rsp-817");
-                                    calc_amo(lines_buf[reqs[reqs_hit_i].way], reqs[reqs_hit_i].line, req_in.coh_msg, req_in.word_mask);
+                                    calc_amo(lines_buf[reqs[reqs_hit_i].way], reqs[reqs_hit_i].line, reqs[reqs_hit_i].msg, reqs[reqs_hit_i].word_mask);
                                     send_rsp_out(RSP_WTdata, rsp_in.addr, reqs[reqs_hit_i].line, reqs[reqs_hit_i].req_id, reqs[reqs_hit_i].req_id, 0, 0, reqs[reqs_hit_i].word_mask);
                                 } else {
                                     // nothing
@@ -1363,7 +1430,7 @@ void llc_spandex::ctrl()
                                 fill_reqs(FWD_INV_SPDX, req_in.req_id, evict_addr_br, 0, way, LLC_SWB, hprots_buf[way], 0, lines_buf[way], owners_buf[way], reqs_empty_i); // save this request in reqs buffer
                             else
                                 fill_reqs(FWD_INV_SPDX, req_in.req_id, evict_addr_br, 0, way, LLC_SI, hprots_buf[way], 0, lines_buf[way], owners_buf[way], reqs_empty_i); // save this request in reqs buffer
-                            reqs[reqs_empty_i].invack_cnt = cnt;
+                            reqs[reqs_empty_i].invack_cnt = cnt; reqs_inv_pending[reqs_empty_i] = inv_sent_mask;
                             evict_stall = true;
                             evict_inprogress = true;
                         }
@@ -1405,8 +1472,8 @@ void llc_spandex::ctrl()
                             } else {
                                 // send rvko
                                 // @TODO this might need thinking
-                                send_fwd_with_owner_mask(FWD_RVK_O, req_in.addr, req_in.req_id, req_in.word_mask, 0);
-                                fill_reqs(req_in.coh_msg, req_in.req_id, addr_br_real, 0, way, LLC_OV, hprots_buf[way], 0, req_in.line, owners_buf[way], reqs_empty_i); // save this request in reqs buffer
+                                send_fwd_with_owner_mask(FWD_RVK_O, req_in.addr, req_in.req_id, owners_buf[way], lines_buf[way]); // every owned word, each to its real owner
+                                fill_reqs(req_in.coh_msg, req_in.req_id, addr_br_real, 0, way, LLC_OV, hprots_buf[way], 0, req_in.line, req_in.word_mask, reqs_empty_i); // save this request in reqs buffer
                                 reqs[reqs_empty_i].is_amo = true;
                             }
                         }
@@ -1415,7 +1482,7 @@ void llc_spandex::ctrl()
                         {
                             int cnt = send_inv_with_sharer_list(req_in.addr, sharers_buf[way]);
                             fill_reqs(req_in.coh_msg, req_in.req_id, addr_br_real, 0, way, LLC_SV, req_in.hprot, 0, req_in.line, req_in.word_mask, reqs_empty_i); // save this request in reqs buffer
-                            reqs[reqs_empty_i].invack_cnt = cnt;
+                            reqs[reqs_empty_i].invack_cnt = cnt; reqs_inv_pending[reqs_empty_i] = inv_sent_mask;
                             reqs[reqs_empty_i].is_amo = true;
                         }
                         break;
@@ -1608,7 +1675,7 @@ void llc_spandex::ctrl()
                                         else
                                         {
                                             send_fwd_out(FWD_INV_SPDX, req_in.addr, req_in.req_id, i, req_in.word_mask);
-                                            cnt ++;
+                                            cnt ++; inv_sent_mask |= (1 << i);
                                         }
                                     }
                                     wait();
@@ -1633,7 +1700,7 @@ void llc_spandex::ctrl()
                                 {
                                     // wait for invack
                                     fill_reqs(req_in.coh_msg, req_in.req_id, addr_br_real, 0, way, LLC_SO, req_in.hprot, 0, lines_buf[way], req_in.word_mask, reqs_empty_i); // save this request in reqs buffer
-                                    reqs[reqs_empty_i].invack_cnt = cnt;
+                                    reqs[reqs_empty_i].invack_cnt = cnt; reqs_inv_pending[reqs_empty_i] = inv_sent_mask;
                                 }
                             }
                             break;
@@ -1710,7 +1777,7 @@ void llc_spandex::ctrl()
                                 }
                                 int cnt = send_inv_with_sharer_list(req_in.addr, sharers_buf[way]);
                                 fill_reqs(req_in.coh_msg, req_in.req_id, addr_br_real, 0, way, LLC_SV, req_in.hprot, 0, lines_buf[way], req_in.word_mask, reqs_empty_i); // save this request in reqs buffer
-                                reqs[reqs_empty_i].invack_cnt = cnt;
+                                reqs[reqs_empty_i].invack_cnt = cnt; reqs_inv_pending[reqs_empty_i] = inv_sent_mask;
                                 dirty_bits_buf[way] = 1;
                             }
                             break;
@@ -1787,7 +1854,7 @@ void llc_spandex::ctrl()
                                 }
                                 int cnt = send_inv_with_sharer_list(req_in.addr, sharers_buf[way]);
                                 fill_reqs(req_in.coh_msg, req_in.req_id, addr_br_real, 0, way, LLC_SV, req_in.hprot, 0, lines_buf[way], req_in.word_mask, reqs_empty_i); // save this request in reqs buffer
-                                reqs[reqs_empty_i].invack_cnt = cnt;
+                                reqs[reqs_empty_i].invack_cnt = cnt; reqs_inv_pending[reqs_empty_i] = inv_sent_mask;
                                 dirty_bits_buf[way] = 1;
                             }
                             break;
@@ -1876,7 +1943,7 @@ void llc_spandex::ctrl()
                                         else
                                         {
                                             send_fwd_out(FWD_INV_SPDX, req_in.addr, req_in.req_id, i, req_in.word_mask);
-                                            cnt ++;
+                                            cnt ++; inv_sent_mask |= (1 << i);
                                         }
                                     }
                                     wait();
@@ -1900,7 +1967,7 @@ void llc_spandex::ctrl()
                                 {
                                     // wait for invack
                                     fill_reqs(req_in.coh_msg, req_in.req_id, addr_br_real, 0, way, LLC_SO, req_in.hprot, 0, temp, req_in.word_mask, reqs_empty_i); // save this request in reqs buffer
-                                    reqs[reqs_empty_i].invack_cnt = cnt;
+                                    reqs[reqs_empty_i].invack_cnt = cnt; reqs_inv_pending[reqs_empty_i] = inv_sent_mask;
                                 }
                             }
                             break;
@@ -1941,6 +2008,18 @@ void llc_spandex::ctrl()
             }
         }
 
+        else if (is_dma_fence) {
+            // Single ordered acknowledge to the originating DMA requester; no
+            // lookup, no cache update. Earlier memory write-backs, forwards and
+            // responses must have completed their handshake first; the
+            // acknowledge is held under normal DMA response backpressure.
+            HLS_DEFINE_PROTOCOL("send_dma_fence_ack");
+            while (!(llc_mem_req.nb_can_put() && llc_fwd_out.nb_can_put() && llc_rsp_out.nb_can_put()))
+                wait();
+            send_dma_rsp_out(LLC_DMA_FENCE_ACK_SPDX, dma_req_in.addr, dma_req_in.line,
+                    dma_req_in.req_id, 0, 1, dma_req_in.word_offset);
+            dma_fence_pending = false;
+        }
         else if (is_dma_req_to_get || is_dma_read_to_resume || is_dma_write_to_resume) {
 
             bool evict_dirty = false;
@@ -1977,12 +2056,20 @@ void llc_spandex::ctrl()
             dbg_recall_valid.write(recall_valid);
 #endif
 
-            if (reqs_cnt == 0 || reqs_peek_req(evict_addr_br, reqs_empty_i))
+            // reqs_peek_req() drives the CPU-request set_conflict flag as a side
+            // effect; it must not leak out of the DMA path (it would replay a
+            // stale llc_req_conflict as a new CPU request).
+            const bool dma_blocked = (reqs_cnt == 0) || reqs_peek_req(evict_addr_br, reqs_empty_i);
+            set_conflict = false;
+            if (dma_blocked)
             {
-                // nothing
+                // blocked by a pending transaction on this line: retry the
+                // same beat later
+                dma_retry = true;
             }
             else
             {
+                dma_retry = false;
                 if (!recall_valid && !recall_pending) {
 #ifdef LLC_DEBUG
                     dbg_evict_addr.write(addr_evict);
@@ -1990,19 +2077,26 @@ void llc_spandex::ctrl()
                 // Recall (may or may not evict depending on miss/hit)
                     if (states_buf[way] == LLC_V && owners_buf[way] != 0)
                     {
-                        send_fwd_with_owner_mask(FWD_RVK_O, addr_evict, dma_req_in.req_id, owners_buf[way], 0);
-                        fill_reqs(req_in.coh_msg, req_in.req_id, evict_addr_br, 0, way, LLC_OV, hprots_buf[way], 0, req_in.line, owners_buf[way], reqs_empty_i);
-                        recall_addr = addr_evict;
+                        // owner ids live in the stored line: each word is revoked from its real owner
+                        send_fwd_with_owner_mask(FWD_RVK_O, addr_evict, 0, owners_buf[way], lines_buf[way]);
+                        // DMA recall: no CPU requester (REQ_S => no response on completion)
+                        fill_reqs(REQ_S, 0, evict_addr_br, 0, way, LLC_OV, hprots_buf[way], 0, lines_buf[way], owners_buf[way], reqs_empty_i);
+                        recall_addr = addr_evict; recall_way = way; recall_evict = evict;
                         recall_pending = true;
 #ifdef LLC_DEBUG
                         dbg_recall_pending.write(recall_pending);
 #endif
                     }
-                    else if (states_buf[way] == LLC_S && dma_req_in.coh_msg == REQ_DMA_WRITE_BURST) {
+                    else if (states_buf[way] == LLC_S && sharers_buf[way] != 0 &&
+                             (dma_req_in.coh_msg == REQ_DMA_WRITE_BURST || evict)) {
+                        // Shared line overwritten by DMA, or evicted for DMA:
+                        // every clean sharer is invalidated and acknowledged.
+                        // The saved line is the current line (restored
+                        // unchanged when the last invack arrives).
                         int cnt = send_inv_with_sharer_list(addr_evict, sharers_buf[way]);
-                        fill_reqs(req_in.coh_msg, req_in.req_id, evict_addr_br, 0, way, LLC_SV, hprots_buf[way], 0, req_in.line, owners_buf[way], reqs_empty_i);
-                        reqs[reqs_empty_i].invack_cnt = cnt;
-                        recall_addr = addr_evict;
+                        fill_reqs(REQ_S, 0, evict_addr_br, 0, way, LLC_SV, hprots_buf[way], 0, lines_buf[way], owners_buf[way], reqs_empty_i);
+                        reqs[reqs_empty_i].invack_cnt = cnt; reqs_inv_pending[reqs_empty_i] = inv_sent_mask;
+                        recall_addr = addr_evict; recall_way = way; recall_evict = evict;
                         recall_pending = true;
 #ifdef LLC_DEBUG
                         dbg_recall_pending.write(recall_pending);
@@ -2049,7 +2143,7 @@ void llc_spandex::ctrl()
                         LLC_DMA_READ_BURST;
 
                         dma_length_t valid_words;
-                        word_offset_t dma_read_woffset;
+                        dma_word_offset_t dma_read_woffset;
                         invack_cnt_t dma_info;
 
                         if (dma_start)
@@ -2057,7 +2151,7 @@ void llc_spandex::ctrl()
                         else
                             dma_read_woffset = 0;
 
-                        dma_length += WORDS_PER_LINE - dma_read_woffset;
+                        dma_length += DMA_WORDS_PER_LINE - dma_read_woffset;
 
                         if (dma_length >= dma_read_length)
                             dma_done = true;
@@ -2067,9 +2161,9 @@ void llc_spandex::ctrl()
                         else if (dma_start)
                             valid_words = dma_length;
                         else if (dma_length > dma_read_length)
-                            valid_words = WORDS_PER_LINE - (dma_length - dma_read_length);
+                            valid_words = DMA_WORDS_PER_LINE - (dma_length - dma_read_length);
                         else
-                            valid_words = WORDS_PER_LINE;
+                            valid_words = DMA_WORDS_PER_LINE;
 
                         if (states_buf[way] == LLC_I) {
 
@@ -2080,7 +2174,7 @@ void llc_spandex::ctrl()
                         }
 
                         dma_info[0] = dma_done;
-                        dma_info.range(WORD_BITS, 1) = (valid_words - 1);
+                        dma_info.range(DMA_WORD_BITS, 1) = (valid_words - 1);
 
                         {
                             HLS_DEFINE_PROTOCOL("send_dma_rsp_out");
@@ -2098,11 +2192,11 @@ void llc_spandex::ctrl()
                     } else { // is_dma_write_to_resume
                         LLC_DMA_WRITE_BURST;
 
-                        word_offset_t dma_write_woffset = dma_req_in.word_offset;
+                        dma_word_offset_t dma_write_woffset = dma_req_in.word_offset;
                         dma_length_t valid_words = dma_req_in.valid_words + 1;
                         bool misaligned;
 
-                        misaligned = (dma_write_woffset != 0 || valid_words != WORDS_PER_LINE);
+                        misaligned = (dma_write_woffset != 0 || valid_words != DMA_WORDS_PER_LINE);
 
                         if (states_buf[way] == LLC_I) {
 
@@ -2119,12 +2213,12 @@ void llc_spandex::ctrl()
                         if (misaligned) {
                             int word_cnt = 0;
 
-                            for (int i = 0; i < WORDS_PER_LINE; i++) {
+                            for (int i = 0; i < DMA_WORDS_PER_LINE; i++) {
 
                                 HLS_UNROLL_LOOP(ON, "misaligned-dma-start-unroll");
 
                                 if (word_cnt < valid_words && i >= dma_write_woffset) {
-                                    write_word(lines_buf[way], read_word(dma_req_in.line, i), i, 0, WORD);
+                                    lines_buf[way].range(32*i + 31, 32*i) = dma_req_in.line.range(32*i + 31, 32*i);
                                     word_cnt++;
                                 }
 
